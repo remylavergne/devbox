@@ -1,0 +1,13 @@
+#!/bin/bash
+set -e
+export PATH="/opt/devbox/bin:$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+eval "$(fnm env --shell bash)"
+fnm use default >/dev/null
+mkdir -p "$HOME/.omp/agent/extensions" "$HOME/.omp/agent/skills"
+rm -f "$HOME/.omp/agent/extensions/network-guard.ts"
+# Quality and vanilla have their own persistent OMP volumes.
+# RTK's official OMP integration installs this extension file.
+if [[ ${DEVBOX_RTK:-on} == off ]]; then
+    rm -f "$HOME/.omp/agent/extensions/rtk.ts"
+fi
+exec "$@"

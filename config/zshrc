@@ -1,0 +1,28 @@
+# History
+HISTFILE="$HOME/.local/state/zsh/history"
+mkdir -p "${HISTFILE:h}"
+HISTSIZE=10000
+SAVEHIST=10000
+setopt appendhistory hist_ignore_dups hist_ignore_space
+
+# Native completion (Tab)
+autoload -Uz compinit
+compinit
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+
+# Lightweight native prompt with Git branch
+autoload -Uz vcs_info add-zsh-hook
+setopt prompt_subst
+zstyle ':vcs_info:*' enable git
+zstyle ':vcs_info:git:*' formats ' %F{yellow}(%b)%f'
+add-zsh-hook precmd vcs_info
+PROMPT='%F{green}devbox%f %F{blue}%~%f${vcs_info_msg_0_}
+%F{green}❯%f '
+
+# Runtime and navigation
+eval "$(fnm env --use-on-cd --shell zsh)"
+eval "$(zoxide init zsh)"
+export PATH="/opt/devbox/bin:$PATH"
+source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh

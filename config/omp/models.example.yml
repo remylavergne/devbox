@@ -1,0 +1,9 @@
+# Example only: verify schema with installed OMP.
+providers:
+  my-provider:
+    baseUrl: https://api.example.com/v1
+    api: openai-completions
+    apiKey: MY_PROVIDER_API_KEY
+    authHeader: true
+    discovery:
+      type: openai-models-list

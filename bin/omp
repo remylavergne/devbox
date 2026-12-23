@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+if [[ ! ${DEVBOX_PROJECT:-} =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]]; then
+ printf "OMP nécessite un projet : relancez devbox --project NOM omp depuis votre hôte.\n" >&2
+ exit 2
+fi
+# Native CLI mode confirmed by omp --help; wrapper is not a security boundary.
+exec "$HOME/.bun/bin/omp" --config=/etc/devbox/omp/permissions.yml --approval-mode="${DEVBOX_APPROVAL:-write}" "$@"

@@ -1,0 +1,3 @@
+# Shared OMP policy. Additional tool rules require runtime validation.
+tools:
+  approvalMode: write

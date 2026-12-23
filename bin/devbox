@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+set -euo pipefail
+usage() {
+ cat <<'EOF'
+Devbox 0.1.11 — environnement de développement Docker
+
+USAGE
+  devbox [options] [commande [arguments...]]
+
+OPTIONS
+  -h, --help                  Afficher cette aide (sans Docker)
+  -p, --profile PROFIL        balanced (défaut), economy (eco), quality, vanilla
+  -n, --network MODE          strict (défaut), open, offline
+  -a, --approval MODE         write (défaut), always-ask, always-ask-cached, yolo
+  -P, --project NOM           Projet enregistré obligatoire
+  -v, --version               Version de Devbox
+
+PROFILS       CAVEMAN   PONYTAIL   RTK
+  balanced    full      full       on
+  economy     ultra     full       on
+  quality     off       lite       off
+  vanilla     off       off        off
+
+COMMANDES
+  (aucune)                    Ouvrir Zsh dans /workspace
+  omp [arguments...]          Lancer OMP (avec --project)
+  proxy reload|logs|allow DOMAINE|list
+  add NOM [CHEMIN]            Enregistrer un projet (défaut : dossier courant)
+  project list|inspect NOM|remove NOM
+  build                       Reconstruire les images
+  help                        Afficher cette aide
+  version                     Version de Devbox
+  Toute autre commande        Exécuter dans le container
+
+EXEMPLES
+  devbox --profile eco --project ethias omp
+  devbox -p quality -n strict --project perso omp
+  devbox add ethias
+  devbox -P ethias --network offline nvim .
+  devbox --project ethias omp --help
+
+Configuration partagée : ~/.config/devbox/omp/models.yml (si présent).
+Les options Devbox précèdent la commande. Squid reste indépendant des permissions OMP.
+EOF
+}
+fail() { printf 'devbox: %s\nUtilisez devbox --help.\n' "$*" >&2; exit 2; }
+mode=strict; profile=balanced; approval=write; project=
+while [[ $# -gt 0 ]]; do
+ case $1 in
+ -h|--help|help) usage; exit 0;;
+ -v|--version|version) echo 'Devbox 0.1.11'; exit 0;;
+ -n|--network) [[ $# -ge 2 ]] || fail 'Mode réseau manquant'; mode=$2; shift 2;;
+ -a|--approval) [[ $# -ge 2 ]] || fail "Mode approval manquant"; approval=$2; shift 2;;
+ -P|--project) [[ $# -ge 2 ]] || fail "Nom de projet manquant"; project=$2; [[ -n $project ]] || fail "Nom de projet vide"; shift 2;;
+ --project=*) project=${1#*=}; [[ -n $project ]] || fail "Nom de projet vide"; shift;;
+ --approval=*) approval=${1#*=}; shift;;
+ -p|--profile) [[ $# -ge 2 ]] || fail 'Profil manquant'; profile=$2; shift 2;;
+ --network=*) mode=${1#*=}; shift;;
+ --profile=*) profile=${1#*=}; shift;;
+ --) shift; break;;
+ -*) fail "Option inconnue : $1";;
+ *) break;;
+ esac
+done
+case $approval in write|always-ask|always-ask-cached|yolo);; *) fail "Mode approval inconnu : $approval";; esac
+case $mode in strict|open|offline);; *) fail "Mode réseau inconnu : $mode";; esac
+case $profile in
+ eco) profile=economy;;
+ balanced|economy|quality|vanilla);;
+ *) fail "Profil inconnu : $profile";;
+esac
+if [[ -n $project ]]; then
+ [[ $project =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || fail "Projet invalide : utiliser 1 à 48 caractères minuscules, chiffres, tirets ou underscores"
+fi
+SOURCE=${BASH_SOURCE[0]}
+while [[ -L $SOURCE ]]; do
+ target=$(readlink "$SOURCE")
+ case $target in /*) SOURCE=$target;; *) SOURCE=$(dirname "$SOURCE")/$target;; esac
+done
+ROOT=$(cd "$(dirname "$SOURCE")/.." && pwd)
+CFG=${XDG_CONFIG_HOME:-$HOME/.config}/devbox
+mkdir -p "$CFG/skills" "$CFG/omp"
+[[ -f $CFG/squid.conf ]] || cp "$ROOT/proxy/squid.conf" "$CFG/squid.conf"
+# Migrate only the known legacy logging directive, preserving custom ACLs.
+if grep -Eq '^[[:space:]]*access_log[[:space:]]+stdio:/dev/stdout[[:space:]]*$' "$CFG/squid.conf"; then
+ backup=$(mktemp "$CFG/squid.conf.pre-0.1.7.XXXXXX")
+ cp -p "$CFG/squid.conf" "$backup"
+ tmp=$(mktemp "$CFG/squid.conf.tmp.XXXXXX")
+ sed -E 's|^[[:space:]]*access_log[[:space:]]+stdio:/dev/stdout[[:space:]]*$|access_log stdio:/var/log/squid/access.log|' "$CFG/squid.conf" > "$tmp"
+ cat "$tmp" > "$CFG/squid.conf"
+ rm -f "$tmp"
+ printf 'Devbox: configuration Squid migrée ; sauvegarde : %s\n' "$backup" >&2
+fi
+if [[ ${1:-} == build ]]; then
+ docker build -t devbox:local "$ROOT"; docker build -t devbox-proxy:local "$ROOT/proxy"; exit
+fi
+# Host-side proxy administration. Never grant private destinations implicitly.
+proxy_reload() {
+ docker exec devbox-proxy squid -k parse -f /etc/squid/devbox.conf
+ docker exec devbox-proxy squid -k reconfigure -f /etc/squid/devbox.conf
+}
+if [[ ${1:-} == proxy ]]; then
+ case ${2:-} in
+ list) cat "$CFG/squid.conf";;
+ logs) docker exec -it devbox-proxy tail -n 50 -f /var/log/squid/access.log;;
+ reload) proxy_reload;;
+ allow)
+  [[ $# == 3 ]] || fail 'Usage : devbox proxy allow DOMAINE'
+  domain=$3
+  [[ $domain =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ && $domain =~ [a-zA-Z]$ && ${#domain} -le 253 ]] || fail 'Nom DNS exact requis (sans URL, port, wildcard ou IP)'
+  domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+  grep -Eq '^acl allowed dstdomain[[:space:]]' "$CFG/squid.conf" || fail 'ACL allowed absente ; modifier manuellement'
+  if awk -v d="$domain" '$1=="acl" && $2=="allowed" && $3=="dstdomain" {for(i=4;i<=NF;i++) if(tolower($i)==d) found=1} END{exit !found}' "$CFG/squid.conf"; then echo 'Domaine déjà présent'; exit 0; fi
+  backup=$(mktemp "$CFG/squid.conf.backup.XXXXXX")
+  cp -p "$CFG/squid.conf" "$backup"
+  tmp=$(mktemp "$CFG/squid.conf.tmp.XXXXXX")
+  awk -v d="$domain" '!added && $1=="acl" && $2=="allowed" && $3=="dstdomain" {print "acl allowed dstdomain " d; added=1} {print}' "$CFG/squid.conf" > "$tmp"
+  # Validate candidate in a disposable container before changing the live file.
+  if ! docker run --rm --network none --entrypoint squid -v "$tmp:/etc/squid/devbox.conf:ro" devbox-proxy:local -k parse -f /etc/squid/devbox.conf; then rm -f "$tmp"; exit 1; fi
+  cat "$tmp" > "$CFG/squid.conf"; rm -f "$tmp"
+  if [[ $(docker inspect -f '{{.State.Running}}' devbox-proxy 2>/dev/null || true) == true ]]; then
+   if ! proxy_reload; then cat "$backup" > "$CFG/squid.conf"; proxy_reload || true; fail 'Rechargement échoué ; configuration restaurée'; fi
+  fi
+  printf 'Domaine ajouté : %s ; sauvegarde : %s\n' "$domain" "$backup";;
+ *) fail 'Usage : devbox proxy reload|logs|list|allow DOMAINE';;
+ esac
+ exit 0
+fi
+# Host-side project registry; project paths are canonical and explicit.
+registry="$CFG/projects"
+mkdir -p "$registry"
+valid_project() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || fail 'Nom de projet invalide'; }
+project_path() { valid_project "$1"; [[ -f $registry/$1 ]] || fail "Projet inconnu : $1 (devbox add $1)"; cat "$registry/$1"; }
+project_volumes() {
+ local name=$1 p
+ for p in balanced economy quality vanilla; do printf '%s\n' "devbox-project-$name-omp-$p"; done
+ for p in nvim state cache; do printf '%s\n' "devbox-project-$name-$p"; done
+}
+case ${1:-} in
+ add)
+  [[ $# -ge 2 && $# -le 3 ]] || fail 'Usage : devbox add NOM [CHEMIN]'
+  valid_project "$2"
+  path=$(cd -- "${3:-$PWD}" && pwd -P) || fail 'Chemin inaccessible'
+  [[ $path != / && $path != "$HOME" && $path != *$'\n'* && $path != *:* ]] || fail 'Chemin trop large ou non pris en charge'
+  if [[ -f $registry/$2 ]]; then
+   [[ $(cat "$registry/$2") == "$path" ]] || fail 'Nom déjà associé à un autre chemin'
+  else
+   (set -o noclobber; printf '%s\n' "$path" > "$registry/$2") || fail 'Enregistrement concurrent'
+  fi
+  printf '%s -> %s\n' "$2" "$path"; exit 0;;
+ project)
+  case ${2:-} in
+   list) [[ $# == 2 ]] || fail 'Usage : devbox project list'; for f in "$registry"/*; do [[ -f $f ]] || continue; printf '%s\t%s\n' "${f##*/}" "$(cat "$f")"; done;;
+   inspect) [[ $# == 3 ]] || fail 'Usage : devbox project inspect NOM'; path=$(project_path "$3"); printf 'Projet : %s\nChemin : %s\nVolumes réservés :\n' "$3" "$path"; project_volumes "$3";;
+   remove)
+    [[ $# == 3 ]] || fail 'Usage : devbox project remove NOM'; path=$(project_path "$3")
+    printf 'Supprimer les volumes de %s (%s), sans toucher au code ? Taper %s : ' "$3" "$path" "$3" >&2
+    read -r answer; [[ $answer == "$3" ]] || fail 'Annulé'
+    volumes=$(docker volume ls --format '{{.Name}}')
+    while IFS= read -r v; do
+     if grep -Fxq "$v" <<< "$volumes"; then
+      [[ -z $(docker ps -aq --filter "volume=$v") ]] || fail "Volume utilisé : $v"
+     fi
+    done < <(project_volumes "$3")
+    while IFS= read -r v; do if grep -Fxq "$v" <<< "$volumes"; then docker volume rm "$v"; fi; done < <(project_volumes "$3")
+    rm -- "$registry/$3";;
+   *) fail 'Usage : devbox project list|inspect NOM|remove NOM';;
+  esac; exit 0;;
+esac
+[[ -n $project ]] || fail 'Projet obligatoire : devbox -P NOM (enregistrer avec devbox add NOM)'
+workspace=$(project_path "$project")
+[[ -d $workspace && $(cd -- "$workspace" && pwd -P) == "$workspace" ]] || fail 'Chemin du projet absent ou modifié'
+# Always mount the registered root, even when invoked from another directory.
+prefix="devbox-project-$project"
+args=(--rm -it --cap-drop ALL --security-opt no-new-privileges -v "$workspace:/workspace" -v "$ROOT/config/omp/permissions.yml:/etc/devbox/omp/permissions.yml:ro" -v "$CFG/skills:/home/dev/.agents/skills:ro" -v "$prefix-omp-$profile:/home/dev/.omp" -v devbox-fnm:/home/dev/.local/share/fnm -v "$prefix-nvim:/home/dev/.local/share/nvim" -v "$prefix-state:/home/dev/.local/state" -v "$prefix-cache:/home/dev/.cache")
+[[ ! -f $CFG/secrets.env ]] || args+=(--env-file "$CFG/secrets.env")
+if [[ -n $project && -f "$CFG/omp/models.yml" ]]; then
+ args+=(--mount "type=bind,source=$CFG/omp/models.yml,target=/home/dev/.omp/agent/models.yml,readonly")
+fi
+# Explicit environment values follow the secrets file.
+case $profile in
+ balanced) caveman=full; ponytail=full; rtk=on;;
+ economy) caveman=ultra; ponytail=full; rtk=on;;
+ quality) caveman=off; ponytail=lite; rtk=off;;
+ vanilla) caveman=off; ponytail=off; rtk=off;;
+esac
+args+=(-e "DEVBOX_PROJECT=$project" -e "DEVBOX_NETWORK=$mode" -e "DEVBOX_PROFILE=$profile" -e "DEVBOX_APPROVAL=$approval" -e "CAVEMAN_DEFAULT_MODE=$caveman" -e "PONYTAIL_DEFAULT_MODE=$ponytail" -e "DEVBOX_RTK=$rtk")
+printf 'Devbox 0.1.11 | projet=%s | profil=%s | réseau=%s | Caveman=%s | Ponytail=%s | RTK=%s\n' "${project:-sans-projet}" "$profile" "$mode" "$caveman" "$ponytail" "$rtk" >&2
+nvim=${XDG_CONFIG_HOME:-$HOME/.config}/nvim
+[[ ! -d $nvim ]] || args+=(-v "$nvim:/home/dev/.config/nvim:ro")
+case $mode in
+ offline) args+=(--network none);;
+ open) ;;
+ strict)
+  docker network inspect devbox-internal >/dev/null 2>&1 || docker network create --internal devbox-internal >/dev/null
+  if ! docker inspect devbox-proxy >/dev/null 2>&1; then
+   docker create --stop-timeout 40 --name devbox-proxy --network bridge -v "$CFG/squid.conf:/etc/squid/devbox.conf:ro" devbox-proxy:local >/dev/null
+   docker network connect --alias proxy devbox-internal devbox-proxy
+  fi
+  if ! docker start devbox-proxy >/dev/null; then
+   printf 'Devbox: démarrage du proxy impossible. Aucun accès réseau de secours.\n' >&2
+   docker logs --tail 50 devbox-proxy >&2 || true
+   exit 1
+  fi
+  ready=0
+  for ((i=0; i<20; i++)); do
+   [[ $(docker inspect -f '{{.State.Running}}' devbox-proxy) == true ]] || break
+   if docker exec devbox-proxy timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' >/dev/null 2>&1; then
+    ready=1; break
+   fi
+   sleep 0.5
+  done
+  if [[ $ready != 1 ]]; then
+   printf 'Devbox: proxy indisponible sur le port 3128 ; lancement annulé.\n' >&2
+   docker logs --tail 50 devbox-proxy >&2 || true
+   exit 1
+  fi
+  args+=(--network devbox-internal -e HTTP_PROXY=http://proxy:3128 -e HTTPS_PROXY=http://proxy:3128 -e http_proxy=http://proxy:3128 -e https_proxy=http://proxy:3128 -e NODE_USE_ENV_PROXY=1)
+ ;;
+esac
+exec docker run "${args[@]}" devbox:local "$@"

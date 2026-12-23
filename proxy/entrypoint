@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+rm -f /run/squid.pid
+exec squid -N -d 1 -f /etc/squid/devbox.conf

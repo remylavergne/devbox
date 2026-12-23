@@ -1,531 +1,275 @@
-# Devbox — Guide utilisateur v0.1.8
+# Devbox
 
-## v0.1.11 — API projets obligatoire (règles actuelles)
+Run a reproducible, isolated Linux development environment in Docker, one workspace and one set of persistent volumes per registered project, with the OMP coding agent and its companion extensions.
 
-```bash
-devbox add ethias /chemin/vers/depot # ou devbox add ethias depuis le dépôt
-devbox project list
-devbox project inspect ethias
-devbox -P ethias -p eco omp
-devbox -P ethias
-```
+Target platforms: macOS ARM64 (primary), Linux AMD64/ARM64.
 
-Tout lancement de container exige `-P NOM` ou `--project NOM` enregistré, même pour Zsh. Les commandes administratives restent indépendantes. Le registre local `~/.config/devbox/projects/` (ou XDG_CONFIG_HOME) associe chaque nom à un chemin canonique ; le dossier enregistré est monté dans /workspace quel que soit le dossier courant. Un nom ne peut pas être réassigné silencieusement. `devbox project remove NOM` demande de retaper le nom, refuse les volumes utilisés et supprime uniquement les volumes réservés au projet et son enregistrement, jamais le code. Une suppression partielle est possible si Docker échoue en cours de route.
+**Documentation:** English · [Français](README.fr.md) · [Installation](INSTALL.md) · [Installation (FR)](INSTALL.fr.md)
 
-Volumes `devbox-project-NOM-omp-PROFIL`, `devbox-project-NOM-nvim`, `devbox-project-NOM-state`, `devbox-project-NOM-cache`. Le volume `devbox-fnm` reste global, ainsi que les images, le proxy, le réseau interne, les secrets, les providers et les skills. Les anciens volumes ne sont pas migrés ni supprimés. Les containers strict partagent le réseau et ne sont pas isolés entre eux. Éviter les sessions concurrentes du même projet/profil et les installations fnm concurrentes. Démarrer un premier proxy avant les autres sessions ; le démarrage concurrent à froid reste non validé.
+Current version: **0.1.11**.
 
-Mise à jour : rsync des sources, make install, puis enregistrer chaque projet. Le proxy existant v0.1.9+ peut rester. Les exemples historiques sans projet ci-dessous nécessitent désormais `-P NOM` pour toute commande de container. Tests Docker réels à effectuer.
+## Quick start
 
-## Sommaire
-
-1. [Installation](#1-installation)
-2. [Utilisation quotidienne](#2-utilisation-quotidienne)
-3. [API Keys](#3-api-keys)
-4. [OMP et profils](#4-omp-et-profils)
-5. [Réseau et proxy Squid](#5-réseau-et-proxy-squid)
-6. [Skills](#6-skills)
-7. [Neovim](#7-neovim)
-8. [Node.js et outils](#8-nodejs-et-outils)
-9. [Persistance](#9-persistance)
-10. [Maintenance et dépannage](#10-maintenance-et-dépannage)
-11. [Sécurité et limites](#11-sécurité-et-limites)
-12. [Évolutions prévues](#12-évolutions-prévues)
-
-## 1. Installation
-
-Prérequis : Docker Desktop démarré sur macOS (ou Docker Engine sous Linux), Bash et Make. Aucun Node.js, Neovim ou Git requis sur l'hôte pour lancer Devbox.
-
-### Installation permanente dans `~/.local/share/devbox`
-
-Décompresser l’archive ZIP (elle contient un dossier `devbox/`). Depuis le dossier extrait, celui qui contient le `Makefile` :
+Requirements: Docker running, Git, Make, Bash. Node.js, Neovim, or any language toolchain are **not** required on the host.
 
 ```bash
-cd "$HOME/Downloads/devbox"  # Adapter au dossier réellement extrait
-mkdir -p "$HOME/.local/share/devbox" "$HOME/.local/bin"
-rsync -a ./ "$HOME/.local/share/devbox/"
+git clone <repo-url> "$HOME/.local/share/devbox"
 cd "$HOME/.local/share/devbox"
-make install
+make install                              # builds both images + symlink ~/.local/bin/devbox
+export PATH="$HOME/.local/bin:$PATH"      # add to ~/.zshrc once
+
+devbox add myapp ~/Projects/myapp         # register a project path
+devbox -P myapp                           # Zsh in /workspace, strict network by default
+devbox -P myapp omp                       # OMP coding agent
 ```
 
-`rsync -a` copie aussi les fichiers cachés et conserve les permissions. Ne pas lancer la copie depuis un autre projet. Si le dossier extrait porte un nom contenant des espaces, conserver les guillemets. La copie met à jour les fichiers existants sans supprimer les fichiers supplémentaires.
+Full instructions: [INSTALL.md](INSTALL.md).
 
-`make install` construit les images `devbox:local` et `devbox-proxy:local`, puis crée le lien symbolique du lanceur. Pour créer ou réparer uniquement ce lien, sans rebuild :
+## How it works
 
-```bash
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$HOME/.local/share/devbox/bin/devbox" "$HOME/.local/bin/devbox"
-ls -l "$HOME/.local/bin/devbox"
+- `bin/devbox` is a host-side Bash launcher. It resolves project names from a local registry and starts an ephemeral container (`docker run --rm -it`) from the `devbox:local` image with the registered project directory bind-mounted at `/workspace`.
+- Each project gets its own named volumes for OMP (per profile), Neovim, XDG state and cache. Code stays on the host.
+- The container runs as non-root user `dev` (UID/GID 1000) with `--cap-drop ALL` and `no-new-privileges`. No Docker socket, SSH agent, or full host `$HOME` is mounted.
+- Network modes: `strict` (default, all traffic through a Squid proxy on a Docker internal network), `open` (normal Docker network), `offline` (no network).
+- Host configuration lives in `${XDG_CONFIG_HOME:-$HOME/.config}/devbox/`: project registry, `secrets.env`, `squid.conf`, personal skills, and optional shared OMP `models.yml`.
+
+## CLI reference
+
+```text
+devbox [options] [command [arguments...]]
 ```
 
-Si un fichier ordinaire existe déjà à cet emplacement, le sauvegarder avant de créer le lien. Le dossier permanent doit rester en place.
+Options must come **before** the command. Everything after the command is forwarded untouched to the process inside the container (e.g. `devbox -P myapp omp --help`).
 
-### Ajouter Devbox au PATH
+| Option | Values | Default | Description |
+|---|---|---|---|
+| `-p, --profile` | `balanced`, `economy` (`eco`), `quality`, `vanilla` | `balanced` | Tooling profile (see Profiles) |
+| `-n, --network` | `strict`, `open`, `offline` | `strict` | Network mode |
+| `-a, --approval` | `write`, `always-ask`, `always-ask-cached`, `yolo` | `write` | OMP approval mode passed by the wrapper |
+| `-P, --project` | registered project name | none | **Required** for any container launch |
+| `-h, --help` | | | Show help (no Docker needed) |
+| `-v, --version` | | | Show version (no Docker needed) |
 
-Si nécessaire, ajouter cette ligne à `~/.zshrc` sur l’hôte (ou au fichier de configuration de votre shell) :
+Long options also accept `--option=value`. Project names must match `[a-z0-9][a-z0-9_-]{0,47}`. Use `--` to stop option parsing.
 
-```zsh
-export PATH="$HOME/.local/bin:$PATH"
-```
+Commands:
 
-Puis vérifier :
-
-```bash
-source ~/.zshrc
-command -v devbox
-devbox --version
-devbox --help
-```
-
-### Mettre à jour une installation existante
-
-Fermer les sessions Devbox actives, extraire la nouvelle archive dans un dossier distinct et répéter la copie `rsync -a` depuis ce dossier. Exécuter `make install` dans `~/.local/share/devbox` si les images doivent être reconstruites. Pour une mise à jour uniquement documentaire, aucun rebuild ni nouveau lien n’est nécessaire. Pour le correctif proxy v0.1.7, recréer également l’ancien container proxy après le build (voir la section dépannage). Ne pas supprimer les volumes Docker ni les fichiers de configuration dans `~/.config/devbox`.
-
-## 2. Utilisation quotidienne
-
-Depuis le dossier du projet sur l'hôte :
-
-```bash
-cd ~/Projects/mon-projet
-devbox
-```
-
-Le shell Zsh s'ouvre dans `/workspace`, sous l'utilisateur `dev`. Le dossier courant est monté en lecture/écriture : les changements sont immédiatement visibles sur l'hôte. `exit` ferme le container. Chaque invocation crée un container temporaire (`--rm`). Les volumes restent persistants.
-
-Syntaxe : `devbox [--network MODE] [--profile PROFIL] [commande] [arguments...]`.
-
-Les options Devbox doivent précéder la commande. Sans commande, Zsh est lancé. Les valeurs par défaut sont `strict` et `balanced`.
-
-| Commande | Action |
+| Command | Description |
 |---|---|
-| `devbox --help` / `devbox -h` | Aide CLI sans Docker |
-| `devbox --version` | Version du lanceur |
-| `devbox` | Terminal Zsh |
-| `devbox --project exemple omp` | OMP avec les extensions upstream |
-| `devbox nvim .` | Neovim dans le projet |
-| `devbox bash` | Terminal Bash |
-| `devbox node --version` | Version Node |
-| `devbox npm install` | Installation des dépendances |
-| `devbox npm test` | Tests du projet |
-| `devbox --network open npm install` | Installation sans filtrage réseau |
-| `devbox --network offline nvim .` | Édition sans réseau |
-| `devbox --network strict --project exemple omp` | OMP avec filtrage strict |
-| `devbox build` | Reconstruction des deux images |
+| *(none)* | Open Zsh in the project workspace |
+| `omp [args...]` | Run OMP (requires `-P`) |
+| `<command> [args...]` | Run any command inside the container |
+| `add NAME [PATH]` | Register a project (defaults to current directory) |
+| `project list` | List registered projects |
+| `project inspect NAME` | Show path and reserved volumes |
+| `project remove NAME` | Delete project volumes and registry entry |
+| `proxy list\|reload\|logs\|allow DOMAIN` | Inspect and manage the Squid proxy |
+| `build` | Rebuild `devbox:local` and `devbox-proxy:local` |
+| `help`, `version` | Same as `--help`, `--version` |
 
-Le script utilise `-it` : son usage est prévu pour un terminal interactif, pas encore pour une CI. Git reste disponible dans le container pour les dépendances, mais vous pouvez gérer vos commits exclusivement sur l'hôte. Attention : `.git` est également monté avec le projet.
+Examples:
 
-## 3. API Keys
+```bash
+devbox add ethias /path/to/repo       # or: cd /path/to/repo && devbox add ethias
+devbox -P ethias                      # Zsh, balanced profile, strict network
+devbox -P ethias -p eco -n open omp   # OMP, economy profile, unfiltered network
+devbox -P ethias nvim .               # Neovim on the project
+devbox -P ethias sh -c 'id; node --version'
+devbox -n offline -P ethias node --version
+```
 
-Sur l'hôte :
+## Projects
+
+Every container launch needs a project registered in `~/.config/devbox/projects/` (or `$XDG_CONFIG_HOME/devbox/projects/`). A project entry is a small file mapping its name to one canonical absolute host path.
+
+- `devbox add NAME [PATH]` canonicalizes the path. `/`, `$HOME`, paths containing `:` or newlines are rejected.
+- A name cannot be silently reassigned to a different path; re-running `add` with the same path is a no-op.
+- Whatever the current host directory, the registered root is mounted at `/workspace`.
+- `devbox project remove NAME` asks you to retype the name, refuses if a reserved volume is still in use by any container, then removes only the project's reserved volumes and its registry entry. It never touches the source code. Deletion can be partial if Docker fails midway.
+
+## OMP, profiles and skills
+
+`omp` in the container is a wrapper (`/opt/devbox/bin/omp`) that requires `DEVBOX_PROJECT` and executes the real binary with `--config=/etc/devbox/omp/permissions.yml --approval-mode=$DEVBOX_APPROVAL`. The policy file is `config/omp/permissions.yml` from the Devbox source tree, bind-mounted read-only; it currently only sets `tools.approvalMode: write`. The wrapper and file are convenience policy, **not a security boundary**: direct binary calls or CLI flags can bypass them.
+
+Profiles set the upstream modes for the bundled extensions:
+
+| Profile | Caveman | Ponytail | RTK |
+|---|---|---|---|
+| `balanced` (default) | `full` | `full` | on |
+| `economy` (`eco`) | `ultra` | `full` | on |
+| `quality` | `off` | `lite` | off |
+| `vanilla` | `off` | `off` | off |
+
+- Caveman and Ponytail modes are passed through `CAVEMAN_DEFAULT_MODE` and `PONYTAIL_DEFAULT_MODE`.
+- RTK is disabled by removing its OMP extension file (`~/.omp/agent/extensions/rtk.ts`) from that profile's volume at container start. Binaries and plugins remain installed; `vanilla` disables automatic optimizations, it does not uninstall extensions.
+- The banner printed at launch shows the requested settings, not verified activation. Upstream integration behavior depends on the installed versions.
+- OMP state is separated per project and per profile: volumes are named `devbox-project-NAME-omp-PROFILE`. Secrets, proxy config, `models.yml` and personal skills are shared.
+
+Shared OMP providers (optional):
+
+- Create `~/.config/devbox/omp/models.yml` on the host. It is mounted read-only at `/home/dev/.omp/agent/models.yml` and shared by all projects and profiles. If absent, the OMP volume's own configuration is used.
+- Start from `config/omp/models.example.yml`, adapt the schema and URL to your installed OMP version, keep `chmod 600`, and never put API keys inside the YAML. Reference the variable name instead and define it in `secrets.env`.
+- Local providers on private IP ranges are blocked by the strict proxy; test them with `-n open` in a dedicated project without sensitive secrets.
+
+Personal skills:
+
+- Put `<name>/SKILL.md` folders under `~/.config/devbox/skills/`. The directory is mounted read-only at `/home/dev/.agents/skills`.
+- The `skills` CLI is installed in the image for fetching third-party skills; inspect third-party skills before using them.
+
+## Network and proxy
+
+| Mode | Behavior |
+|---|---|
+| `strict` (default) | Container on Docker internal network `devbox-internal`; HTTP(S) goes through `devbox-proxy` (Squid). No fallback to `open`; launch aborts if the proxy is not ready. |
+| `open` | Normal Docker network, no Devbox filtering. |
+| `offline` | `--network none`. No external or local model APIs. |
+
+In strict mode, the launcher:
+
+1. Creates the internal `devbox-internal` network if needed.
+2. Creates the `devbox-proxy` container on the bridge network if absent, and connects it to `devbox-internal` with alias `proxy`.
+3. Starts it if stopped, then waits up to ~10s for TCP `127.0.0.1:3128` inside the proxy. Aborts on failure.
+4. Sets `HTTP_PROXY`, `HTTPS_PROXY`, their lowercase variants, and `NODE_USE_ENV_PROXY=1` in the container.
+
+Squid policy comes from `${XDG_CONFIG_HOME:-$HOME/.config}/devbox/squid.conf`. The launcher copies `proxy/squid.conf` to that path only if it is missing. Default policy:
+
+- Allowlist: `api.openai.com`, `api.anthropic.com`, `openrouter.ai`, `generativelanguage.googleapis.com`, `registry.npmjs.org`, `nodejs.org`.
+- Denylist: `.pastebin.com`, `.webhook.site`.
+- Denies private/loopback/link-local ranges, non-80/443 ports, `CONNECT` outside 443, and everything not allowlisted. Caching is disabled.
+- A leading `.` in `acl allowed dstdomain` includes subdomains.
+
+Proxy administration (host side):
+
+```bash
+devbox proxy list                  # print the active host squid.conf
+devbox proxy allow llm.example.com # add exact DNS name, validate, reload if running
+devbox proxy reload                # parse and reconfigure the running proxy
+devbox proxy logs                  # follow /var/log/squid/access.log in the proxy
+```
+
+`proxy allow` accepts an exact DNS hostname only (no URL, port, wildcard, or IP), saves a backup, validates the config in a disposable container using `devbox-proxy:local`, then updates the host file and reloads the proxy if it is running. Existing deny rules still take precedence. If you edit `squid.conf` manually:
+
+- Edit the file in place: an atomic replacement (rename) can leave the old inode bind-mounted, so the container keeps the old config. If in doubt, recreate the proxy: `docker rm -f devbox-proxy` (it is recreated at the next strict launch).
+- Run `devbox proxy reload`. Changes affect all strict sessions. Don't edit from multiple terminals at once.
+- Squid logs can contain sensitive URLs/data.
+
+Quick checks:
+
+```bash
+devbox -P myapp -n strict curl -sI --max-time 10 https://registry.npmjs.org | head -1   # allowed → 200
+devbox -P myapp -n strict curl -sI --max-time 10 https://github.com | head -1           # denied → 403
+docker network inspect devbox-internal --format 'Internal={{.Internal}}'                # true
+```
+
+## Host configuration and secrets
+
+```text
+~/.config/devbox/            # or $XDG_CONFIG_HOME/devbox
+├── projects/NAME            # one file per project: canonical absolute path
+├── secrets.env              # optional, injected with docker run --env-file
+├── omp/models.yml           # optional, mounted read-only for shared providers
+├── skills/NAME/SKILL.md     # optional, mounted read-only
+└── squid.conf               # created from proxy/squid.conf on first use
+```
+
+API keys (`secrets.env`):
 
 ```bash
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/devbox"
 mkdir -p "$CFG"
-touch "$CFG/secrets.env"
-chmod 600 "$CFG/secrets.env"
-nano "$CFG/secrets.env"
+(umask 077; touch "$CFG/secrets.env")
+$EDITOR "$CFG/secrets.env"
 ```
 
-Exemple (ne renseigner que les fournisseurs utilisés) :
-
-```dotenv
-ANTHROPIC_API_KEY=...
-OPENAI_API_KEY=...
-OPENROUTER_API_KEY=...
-GEMINI_API_KEY=...
-GROQ_API_KEY=...
-```
-
-Les noms exacts dépendent du fournisseur et de la version OMP. Utiliser des lignes `NOM=valeur`, sans `export`. Le script injecte automatiquement ce fichier via `docker run --env-file`, sans reconstruction. Les variables exportées sur l'hôte ne sont pas automatiquement transmises.
-
-Ne jamais committer ce fichier ni afficher les clés dans les logs. Les processus du container et les plugins peuvent lire les secrets injectés. Pour une isolation plus forte, utiliser un proxy LLM externe.
-
-### Démarrer sans secrets
-
-L'option `--no-secrets` n'existe pas encore. Renommer temporairement le fichier depuis l'hôte (ne pas écraser une sauvegarde existante) :
+Use `NAME=value` lines without `export`; see `secrets.env.example`. Only variables in this file are forwarded — exported host variables are not. The file is passed as environment variables, so all container processes can read them. Host variables are not otherwise inherited. To run without secrets, temporarily rename the file (there is no `--no-secrets` flag yet).
 
 ```bash
 mv "$CFG/secrets.env" "$CFG/secrets.env.disabled"
-# Effectuer les essais sans secrets
-# Puis restaurer :
+# ... test ...
 mv "$CFG/secrets.env.disabled" "$CFG/secrets.env"
 ```
 
-Cela ne supprime pas d'éventuels identifiants déjà enregistrés dans le volume OMP. Pour des essais non fiables, préférer un environnement et des volumes dédiés.
+## Included tools
 
-## 4. OMP et profils
-
-```bash
-devbox --project exemple omp
-devbox --profile balanced --project exemple omp
-```
-
-Les trois intégrations sont installées directement depuis leurs projets officiels au build, sans API Keys :
-
-| Outil | Dépôt officiel | Installation dans le Dockerfile |
-|---|---|---|
-| RTK | [rtk-ai/rtk](https://github.com/rtk-ai/rtk) | Installateur officiel puis `rtk init --agent omp --global --auto-patch` |
-| Caveman | [JuliusBrussee/caveman](https://github.com/JuliusBrussee/caveman) | `npx -y github:JuliusBrussee/caveman#v5.1.0 -- --only omp --non-interactive` |
-| Ponytail | [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) | `omp plugin marketplace add DietrichGebert/ponytail` puis `omp plugin install ponytail@ponytail` |
-
-RTK réduit les sorties terminal, Caveman la verbosité et Ponytail encourage la simplicité du code. Aucun pack intermédiaire n'est installé. Seul Caveman est figé parmi ces trois outils. Les installations et leur coexistence restent à tester.
-
-### Profils
-
-| Profil | Caveman | Ponytail | RTK |
-|---|---|---|---|
-| balanced (défaut) | full | full | activé |
-| economy (alias eco) | ultra | full | activé |
-| quality | off | lite | désactivé |
-| vanilla | off | off | désactivé |
-
-```bash
-devbox --help
-devbox -h
-devbox --version
-devbox --profile eco --project exemple omp
-devbox -p quality -n strict --project exemple omp
-devbox --profile vanilla --project exemple omp
-```
-
-Les modes Caveman et Ponytail sont transmis via leurs variables upstream `CAVEMAN_DEFAULT_MODE` et `PONYTAIL_DEFAULT_MODE`. RTK est désactivé en retirant son hook officiel `agent/extensions/rtk.ts` uniquement dans les volumes quality et vanilla. Les binaires et plugins restent installés ; vanilla signifie désactivation des optimisations automatiques, pas suppression de toutes les extensions.  `devbox rtk gain` affiche les statistiques RTK.
-
-Balanced conserve `devbox-omp-upstream`. Les autres profils utilisent `devbox-omp-upstream-economy`, `devbox-omp-upstream-quality` et `devbox-omp-upstream-vanilla`. Sessions et authentifications OMP sont donc distinctes entre profils ; les API Keys et autres volumes restent communs. Les modes effectifs doivent être vérifiés dans OMP : les intégrations upstream et le chemin RTK n'ont pas été testés dans Docker ici.
-
-### Migration depuis v0.1.2
-
-Le nouveau volume `devbox-omp-upstream` évite de réutiliser les anciens plugins. Le volume `devbox-omp` reste intact ; les sessions et réglages anciens ne sont pas migrés automatiquement. Ne pas recopier intégralement l'ancien volume, au risque de réintroduire les anciens plugins. Les secrets, skills personnels et autres volumes restent inchangés.
-
-Les plugins sont installés dans l'image ; un volume OMP déjà initialisé peut masquer les mises à jour ultérieures de ces fichiers. Sauvegarder les sessions avant toute migration ou réinitialisation.
-
-## 5. Réseau et proxy Squid
-
-| Mode | Exemple | Comportement |
-|---|---|---|
-| strict (défaut) | `devbox --network strict --project exemple omp` | Proxy statique, sans confirmation réseau heuristique |
-| open | `devbox --network open --project exemple omp` | Réseau Docker normal, sans filtrage Devbox |
-| offline | `devbox --network offline` | Réseau Docker désactivé |
-
-En strict, le container rejoint `devbox-internal`, un réseau Docker interne. Squid (`devbox-proxy`) est connecté également au réseau bridge. Les variables HTTP_PROXY, HTTPS_PROXY et leurs variantes minuscules sont configurées, ainsi que NODE_USE_ENV_PROXY=1. Certains clients peuvent ignorer ces variables et échouer.
-
-
-### Modifier la whitelist / blacklist
-
-Sur l'hôte, éditer `${XDG_CONFIG_HOME:-$HOME/.config}/devbox/squid.conf`. Ce fichier est créé au premier lancement (ou build).
-
-Whitelist initiale : `api.openai.com`, `api.anthropic.com`, `openrouter.ai`, `generativelanguage.googleapis.com`, `registry.npmjs.org`, `nodejs.org`.
-
-Blacklist initiale : `.pastebin.com`, `.webhook.site`. Squid refuse aussi certaines plages privées et les ports autres que 80/443 ; CONNECT est limité au port 443. Les autres destinations sont refusées par défaut.
-
-Pour autoriser un domaine, compléter la ligne `acl allowed dstdomain` ; pour le bloquer, compléter `acl denied dstdomain`. Un préfixe `.` inclut les sous-domaines. N'autoriser que les destinations nécessaires.
-
-```bash
-nano "${XDG_CONFIG_HOME:-$HOME/.config}/devbox/squid.conf"
-docker restart devbox-proxy
-docker logs --tail 50 devbox-proxy
-```
-
-Si le proxy n'existe pas encore, il sera créé au prochain lancement strict. Après édition, vérifier que Squid utilise bien le nouveau fichier ; si nécessaire recréer le proxy (voir maintenance). Les changements affectent toutes les sessions utilisant ce proxy.
-
-### Tester le réseau
-
-```bash
-devbox --network strict curl -I https://registry.npmjs.org
-devbox --network strict curl -I https://example.com
-```
-
-Avec la configuration initiale, la première destination est autorisée, la seconde doit être refusée. Ce test ne constitue pas un audit de sécurité. En offline, les modèles distants ne sont pas accessibles. Les modèles locaux sur l'hôte ne sont pas automatiquement accessibles en strict/offline ; aucune exception spécifique n'est configurée.
-
-## 6. Skills
-
-### Skills personnels
-
-Sur l'hôte, créer des dossiers contenant chacun un `SKILL.md` :
-
-```text
-~/.config/devbox/skills/
-├── angular/SKILL.md
-├── flutter/SKILL.md
-├── golang/SKILL.md
-└── clean-code/SKILL.md
-```
-
-Exemple :
-
-```markdown
----
-name: clean-code
-description: Apply clean code principles when writing code.
----
-
-- Prefer simple solutions.
-- Follow existing project conventions.
-- Avoid unnecessary abstractions.
-- Write meaningful tests.
-```
-
-Le dossier global est monté en lecture seule dans `/home/dev/.agents/skills`, séparément des skills natifs des extensions. Redémarrer OMP après modification. Vérifier la découverte effective dans la version OMP installée. Les mécanismes de découverte des skills propres à un projet dépendent de la version OMP.
-
-### Gestionnaire de packages
-
-Le CLI [skills](https://github.com/vercel-labs/skills) est installé dans l'image. Pour récupérer des skills, utiliser un dossier temporaire dédié et désactiver l'injection des secrets comme décrit à la section 3.
-
-```bash
-mkdir -p /tmp/devbox-skills
-cd /tmp/devbox-skills
-devbox --network open skills add OWNER/REPO
-```
-
-Remplacer OWNER/REPO par le dépôt choisi. Sélectionner une installation locale au dossier temporaire si le CLI le propose. Inspecter les fichiers et copier les dossiers de skills retenus dans le dossier global sur l'hôte. Une installation globale directe peut échouer sur le montage en lecture seule ou ne pas persister. Vérifier les chemins générés par le CLI.
-
-Alternative si Node.js est installé sur l'hôte : `npx skills add OWNER/REPO`.
-
-AMP : aucun gestionnaire spécifique de ce nom n'a été identifié ni intégré. Tout gestionnaire produisant des dossiers au format SKILL.md peut être utilisé avec cette méthode. Les skills tiers peuvent contenir des instructions ou scripts dangereux ; les examiner avant utilisation.
-
-## 7. Neovim
-
-```bash
-devbox nvim .
-devbox nvim src/main.ts
-```
-
-Si `${XDG_CONFIG_HOME:-$HOME/.config}/nvim` existe sur l'hôte, il est monté en lecture seule dans le container. Sinon, le fichier `config/nvim/init.lua` fourni est utilisé. Neovim n'a pas besoin d'être installé sur l'hôte.
-
-Neovim est installé depuis les releases officielles Linux ARM64/AMD64 (`NVIM_VERSION=stable`, surcharge possible via `docker build --build-arg NVIM_VERSION=v...`).
-
-Le fallback est minimal, pas une distribution IDE complète. Les plugins qui écrivent dans la configuration peuvent échouer. Les plugins, parsers et LSP Linux doivent être installés séparément des binaires macOS ; le volume Neovim est prévu à cet effet. Les téléchargements peuvent nécessiter des domaines supplémentaires autorisés. Git est présent pour les gestionnaires de plugins.
-
-## 8. Node.js et outils
-
-fnm fournit Node.js LTS et npm. L'entrypoint active la version par défaut à chaque démarrage ; Zsh initialise fnm avec `--use-on-cd` pour les changements de dossier.
-
-```bash
-devbox
-fnm list
-fnm install 22
-fnm use 22
-node --version
-```
-
-La version 22 est un exemple ; choisir celle du projet. Les téléchargements nécessitent l'accès réseau approprié. Les versions installées persistent dans le volume fnm. Une commande directe `devbox npm ...` utilise la version par défaut, pas nécessairement celle de `.nvmrc` ou `.node-version` : vérifier ou sélectionner explicitement la version dans le shell.
-
-| Catégorie | Outils inclus |
+| Category | Tools |
 |---|---|
-| Shell | Zsh, complétion native Tab, autosuggestions, syntax-highlighting, zoxide |
-| JavaScript | fnm, Node LTS, npm, Bun |
+| Shell | Zsh, native completion, autosuggestions, syntax highlighting, zoxide |
+| JavaScript | fnm, Node.js LTS, npm, Bun |
 | Python | Python 3, uv |
-| Édition | Neovim |
-| Recherche | ripgrep (rg), fd, fzf |
-| Fichiers | bat, eza, tree |
-| Données | jq, yq (version Debian) |
-| Réseau | curl, wget |
-| Compilation | GCC, G++, Make, pkg-config |
-| Scripting | ShellCheck, shfmt |
-| Terminal | tmux |
-| IA | OMP, RTK, skills |
+| Editor | Neovim (upstream release, `NVIM_VERSION=stable` at build) |
+| Search | ripgrep (`rg`), fd, fzf |
+| Files | bat, eza, tree |
+| Data | jq, yq |
+| Network | curl, wget, Git |
+| Build | GCC, G++, Make, pkg-config, shellcheck, shfmt, tmux |
+| Browser | Chromium + fonts-liberation (`CHROME_BIN=/usr/bin/chromium`) |
+| AI | OMP, RTK, Caveman, Ponytail, `skills` CLI |
 
-## 9. Persistance
+Neovim uses `$HOME/.config/nvim` from the host if it exists (mounted read-only); otherwise the minimal image fallback from `config/nvim/init.lua`. Basic config is not an IDE distribution; Linux plugins/LSPs must be installed inside the container (persisted in project volumes).
 
-Configuration hôte : `${XDG_CONFIG_HOME:-$HOME/.config}/devbox/` contient `secrets.env`, `squid.conf`, `skills/` et `omp/`. Aucun config.toml ni network-policy.json n'est lu par cette version.
+Build arguments: `OMP_VERSION` (default `latest`), `NVIM_VERSION` (default `stable`), `TARGETARCH` (`arm64` or `amd64`, set by Docker buildx).
 
-| Volume Docker | Destination |
+## Persistence and volumes
+
+Per-project volumes (created on first use):
+
+| Volume | Container path |
 |---|---|
-| devbox-omp-upstream | `/home/dev/.omp` |
-| devbox-fnm | `/home/dev/.local/share/fnm` |
-| devbox-nvim | `/home/dev/.local/share/nvim` |
-| devbox-state | `/home/dev/.local/state` (dont historique Zsh) |
-| devbox-cache | `/home/dev/.cache` |
+| `devbox-project-NAME-omp-balanced` / `-economy` / `-quality` / `-vanilla` | `/home/dev/.omp` |
+| `devbox-project-NAME-nvim` | `/home/dev/.local/share/nvim` |
+| `devbox-project-NAME-state` | `/home/dev/.local/state` (incl. Zsh history) |
+| `devbox-project-NAME-cache` | `/home/dev/.cache` |
 
-Ces volumes sont partagés entre projets. Tous les caches et outils installés manuellement ne sont pas nécessairement persistants : seuls les chemins montés le sont. Les fichiers du projet, dont node_modules si installé dans le projet, restent sur l'hôte. Les modules natifs Linux peuvent être incompatibles avec une installation macOS du même projet.
+Global state: `devbox-fnm` volume (`/home/dev/.local/share/fnm`, shared Node installs), images, the `devbox-proxy` container, `devbox-internal` network, and everything under `~/.config/devbox/`.
 
-```bash
-docker volume ls --filter name=devbox-
-```
+Only mounted paths persist. Project files and `node_modules` live on the host. Legacy per-user volumes are not migrated or removed automatically; use `devbox project remove` to delete project volumes.
 
-Ne pas supprimer les volumes sans sauvegarde : ils peuvent contenir des sessions OMP, des identifiants, des plugins et des versions Node.
-
-## 10. Maintenance et dépannage
-
-### Vérifier l'installation
+## Updating
 
 ```bash
-devbox --network offline
-pwd
-whoami
-echo "$SHELL"
-node --version
-npm --version
-fnm --version
-bun --version
-omp --version
-rtk --version
-nvim --version
-uv --version
-zoxide --version
-```
-
-Attendu : `/workspace`, utilisateur `dev`, shell `/bin/zsh`. Quitter avec `exit`.
-
-### Reconstruire
-
-```bash
-devbox build
-# ou depuis le dossier source :
-make install
-```
-
-Le cache Docker est réutilisé. Les volumes existants ne sont pas remplacés automatiquement par les données des nouvelles images. Les dépendances utilisent encore des versions flottantes ; reconstruire ne garantit pas une mise à jour de toutes les couches mises en cache.
-
-### Proxy bloqué ou image proxy mise à jour
-
-Après avoir fermé les sessions Devbox actives :
-
-```bash
-docker logs --tail 100 devbox-proxy
-docker rm -f devbox-proxy
-```
-
-Le prochain lancement strict recrée le proxy. Cette opération ne supprime pas les volumes de travail.
-
-### Erreurs fréquentes
-
-- `command not found: devbox` : vérifier le PATH et le lien symbolique.
-- Docker indisponible : démarrer Docker Desktop ou le service Docker.
-- Permission refusée dans le projet : sous Linux, vérifier les UID/GID (dev utilise normalement UID 1000). Ne pas appliquer un chmod 777 récursif.
-- Accès Internet refusé : vérifier le mode réseau, la whitelist, les logs Squid et le support proxy du client.
-- OMP échoue avant de démarrer : vérifier fnm, les extensions upstream et les logs OMP. L'entrypoint supprime Network Guard résiduel à chaque lancement.
-- Neovim ne charge pas ses plugins : vérifier les chemins, la configuration en lecture seule et les dépendances Linux.
-- Une commande directe échoue en CI : le script impose actuellement un terminal interactif.
-
-## 11. Sécurité et limites
-
-Le container utilise un utilisateur non-root, `--cap-drop ALL` et `no-new-privileges`. Aucun socket Docker, agent SSH ou dossier HOME complet n'est monté. Les configurations Neovim et skills hôte sont en lecture seule. Le projet reste toutefois accessible en écriture, y compris `.git` : sauvegarder les données importantes.
-
-Les secrets sont lisibles par les processus internes. Le hook OMP est heuristique, copié dans un volume accessible en écriture, et ne constitue pas une frontière de sécurité. Squid applique une politique statique ; les autorisations dynamiques de confiance restent à développer. DNS, accès hôte, redirections, tunnels, destinations autorisées et comportement Docker Desktop nécessitent des tests de sécurité supplémentaires. Ne pas utiliser ce prototype avec un agent non fiable ou des secrets sensibles.
-
-Les versions des dépendances et extensions ne sont pas toutes figées ni auditées. Le build vérifie les versions des exécutables principaux mais ne valide pas toutes les fonctionnalités. Le proxy est Squid, et non le proxy Go initialement envisagé. Le mode open ne fournit pas de filtrage Devbox.
-
-## 12. Évolutions prévues
-
-Les commandes suivantes ne sont **pas implémentées** dans v0.1.8 : `devbox doctor`, `devbox update`, `devbox clean`, `devbox skills list`, `devbox network allow`, `devbox --no-secrets`, `devbox --port`.
-
-Autres améliorations : volumes par projet, autorisation réseau dynamique depuis une interface hôte de confiance, versions figées, gestion des UID/GID, tests ARM64/AMD64.
-
----
-
-Documentation actualisée pour v0.1.8. Reconstruire l’image pour intégrer le nouveau shell.
-
-## Configuration partagée des providers OMP (v0.1.7)
-
-Le dossier `~/.config/devbox/omp/` est créé automatiquement. Créez `models.yml` sur l’hôte pour partager les providers entre tous les profils. Le fichier est monté en lecture seule ; éditez-le sur l’hôte. S’il est absent, la configuration du volume existant reste utilisée. Aucun volume n’est supprimé. Pour migrer une configuration existante, copiez son contenu avant de créer le fichier hôte.
-
-```bash
-mkdir -p ~/.config/devbox/omp
-nvim ~/.config/devbox/omp/models.yml
-chmod 600 ~/.config/devbox/omp/models.yml
-```
-
-Exemple de provider personnalisé (adapter URL et schéma à la version OMP installée) :
-
-```yaml
-providers:
-  my-provider:
-    baseUrl: https://api.example.com/v1
-    api: openai-completions
-    apiKey: MY_PROVIDER_API_KEY
-    authHeader: true
-    discovery:
-      type: openai-models-list
-```
-
-Dans `~/.config/devbox/secrets.env`, ajouter `MY_PROVIDER_API_KEY=...` et protéger le fichier avec `chmod 600`. Ne pas placer les clés dans le YAML. Tester avec `devbox -p eco -n open --project exemple omp` puis `/model`. Le proxy peut bloquer la découverte en mode strict. Les changements de configuration ne nécessitent pas de rebuild ; relancer le container. Les sessions restent séparées par profil. Le schéma discovery et le comportement du montage en lecture seule restent à valider avec la version OMP effectivement installée.
-
-## Permissions Neovim et volumes XDG (v0.1.7)
-
-Le Dockerfile initialise les répertoires de données, état et cache avec le propriétaire `dev:dev` avant le passage à l'utilisateur non-root. Les nouveaux volumes nommés utilisent ces permissions lors de leur initialisation normale par Docker. Les volumes existants ne sont pas modifiés automatiquement.
-
-Si le volume Neovim existant appartient à root, arrêter les sessions Devbox concernées puis exécuter :
-
-```bash
-docker run --rm -v devbox-nvim:/data debian:trixie-slim chown -R 1000:1000 /data
-devbox bash -c 'ls -ld ~/.local/share/nvim'
-```
-
-Cette migration conserve les données. Ne pas supprimer le volume. Reconstruire l'image avec `make install` pour appliquer le correctif aux futures installations.
-
-## Maintenance assistée par IA
-
-Le fichier [SKILL.md](SKILL.md) à la racine constitue la spécification vivante du projet. Toute évolution doit mettre à jour ce fichier et le README dans la même modification, en distinguant les tests validés des tests restant à effectuer.
-
-## Correctif Squid v0.1.7
-
-Crash observé : Squid 6.13 quitte avec code 1 car l'utilisateur proxy ne peut pas ouvrir `/dev/stdout` pour access_log. Le lien causal avec le VPN n'est pas établi. Les journaux d'accès sont désormais écrits dans `/var/log/squid/access.log`, le cache log dans `/var/log/squid/cache.log` et `-d 1` expose les diagnostics sur stderr. Le Dockerfile initialise les permissions. Le lanceur migre la directive historique exacte dans la configuration hôte, avec sauvegarde, sans modifier les ACL. Les directives personnalisées différentes restent à vérifier manuellement.
-
-Après fermeture des sessions actives : `make install`, puis `docker rm -f devbox-proxy` (si présent) pour recréer le proxy avec la nouvelle image au prochain lancement. Aucun volume de travail à supprimer. Le lanceur vérifie le processus et l'écoute TCP locale sur 3128 avant de démarrer Devbox en strict ; aucun repli vers open. Ce test ne garantit pas la connectivité externe ni l'application des ACL.
-
-Diagnostic : `docker logs --tail 100 devbox-proxy`, `docker exec devbox-proxy tail -n 50 /var/log/squid/access.log` (proxy actif), ou `docker cp devbox-proxy:/var/log/squid/cache.log /tmp/devbox-squid.log` (même arrêté). Les logs d'accès restent dans le conteneur proxy et peuvent contenir des informations sensibles ; surveiller leur taille. Tester strict avec et sans VPN et vérifier un domaine autorisé et un domaine refusé. Build et tests runtime non exécutés dans l'environnement de génération.
-
-## v0.1.8 — Shell simplifié
-
-Starship et zsh-autocomplete sont retirés du Dockerfile et de config/zshrc. La complétion native via Tab, les suggestions historiques, la coloration syntaxique, fnm et zoxide restent disponibles. Le prompt natif affiche le répertoire et la branche Git, sans version Node permanente. Après mise à jour des sources, fermer les sessions et exécuter `make install` pour reconstruire les images, puis ouvrir une nouvelle session. Conserver les volumes et secrets existants. Le réseau strict reste le défaut ; les permissions OMP sont chargées automatiquement. Vérifier la saisie, Tab, les suggestions et le changement de version Node dans un nouveau container. Le correctif d’affichage reste à valider en terminal réel.
-
-## v0.1.9 — Permissions natives et maintenance du proxy
-
-Fermer toutes les sessions Devbox avant migration. Depuis le dossier extrait contenant le Dockerfile :
-
-```bash
-rsync -a ./ "$HOME/.local/share/devbox/"
 cd "$HOME/.local/share/devbox"
-rm -f config/omp/network-guard.ts
+git status --short && git pull --ff-only
 make install
-docker rm -f devbox-proxy # seulement si le conteneur existe
+```
+
+- Back up `secrets.env`, `models.yml`, private skills, and any volumes you care about.
+- Do not delete volumes for a normal update.
+- If the proxy image or entrypoint changed, recreate the proxy after closing strict sessions: `docker rm -f devbox-proxy` (recreated on next strict launch).
+- Configuration in `~/.config/devbox/` is preserved. The existing `squid.conf` is never overwritten automatically: compare with `proxy/squid.conf` and merge deliberately.
+
+## Maintenance and troubleshooting
+
+```bash
 devbox --version
-devbox -p eco --project exemple omp
+devbox --help
+docker volume ls --filter name=devbox-
+docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Networks}}'
+docker logs --tail 100 devbox-proxy
+docker exec devbox-proxy tail -n 50 /var/log/squid/access.log
 ```
 
-Ne pas supprimer les volumes ni les secrets. Le mode ask est retiré ; strict reste le défaut, open et offline restent disponibles. L'entrypoint nettoie l'ancien hook Network Guard dans chaque volume de profil au prochain lancement. Le diagnostic précédent a confirmé strict lors d'un tool_call sans popup ; la cause initiale n'a pas été reproduite.
+| Symptom | Check |
+|---|---|
+| `devbox: command not found` | `~/.local/bin` in `PATH`; symlink points to `~/.local/share/devbox/bin/devbox`. |
+| Missing project error | Run `devbox add NAME PATH`; paths must exist and be canonicalizable. |
+| Docker errors | Docker Desktop/Engine running; daemon permission under Linux. |
+| Internet denied in strict | Mode, `squid.conf` allowlist, `devbox proxy logs`; not every client honors `HTTP(S)_PROXY`. |
+| Proxy unavailable | `docker logs devbox-proxy`; close sessions, `docker rm -f devbox-proxy`, retry strict launch. |
+| Chromium sandbox failure | Diagnose the Docker restriction; do not blanket-add `--no-sandbox`. |
+| Permission errors in workspace | Linux host UID/GID should match container UID 1000; don't `chmod 777`. |
+| Commands fail in CI | The launcher always passes `-it`; a TTY is currently required. |
+| OMP fails to start | Check volumes/extensions with `omp --version`; entrypoint clears legacy `network-guard.ts` and disabled profile's `rtk.ts`. |
 
-Le wrapper `/opt/devbox/bin/omp` charge le fichier Git `config/omp/permissions.yml`, monté en lecture seule sous `/etc/devbox/omp/permissions.yml`, et transmet `--approval-mode` (write par défaut). `devbox -a always-ask --project exemple omp`, `devbox -a always-ask-cached --project exemple omp` et `devbox -a yolo --project exemple omp` sélectionnent les autres modes natifs. Le wrapper s'applique aussi dans Zsh. La politique ne contient que tools.approvalMode : les règles détaillées bash.patterns et tools.approval proposées auparavant ne sont pas validées et ne sont pas activées. Les permissions OMP ne constituent pas une frontière de sécurité ; un appel direct au binaire ou des options CLI peuvent les contourner. Squid reste indépendant. Vérifier `type -a omp`, `omp --help`, puis tester les confirmations et écritures dans un dépôt jetable sans remote. La priorité des overlays et le comportement des modes restent à vérifier en conditions réelles.
+## Security and limitations
 
-Commandes hôte :
+- Container controls: non-root `dev` user, `--cap-drop ALL`, `no-new-privileges`, no Docker socket/SSH key/full host `$HOME`.
+- The project directory is mounted read-write, including `.git`. Host Neovim config and skills are read-only.
+- Secrets are environment variables readable by container processes and plugins. OMP permission/approval modes are advisory, not an isolation boundary.
+- Squid is a static HTTP/HTTPS allowlist proxy, not a DLP or a per-container firewall: strict containers share `devbox-internal`; DNS, allowed domains, redirects, and Docker Desktop networking are not hardened. Local/private destinations are denied in strict.
+- Avoid concurrent sessions of the same project/profile and concurrent fnm installs. Cold-start concurrency of the proxy has not been validated.
+- The build downloads from upstream installers and floating versions (`OMP_VERSION=latest`, `NVIM_VERSION=stable`, etc.); it is configuration-reproducible, not a bit-for-bit reproducible build.
+- This is a prototype: do not use it with untrusted agents or high-value secrets.
 
-```bash
-devbox proxy list
-devbox proxy allow llm.example.com
-devbox proxy reload
-devbox proxy logs
-```
+Not implemented: `devbox doctor`, `devbox update`, `devbox clean`, `devbox --no-secrets`, `devbox --port`, dynamic network approval.
 
-allow accepte un nom DNS exact, sauvegarde le fichier hôte, valide la syntaxe dans un conteneur jetable puis recharge le proxy actif ; sinon la règle sera utilisée au prochain démarrage. Aucun port ni IP privée n'est ouvert automatiquement. Les règles de refus existantes restent prioritaires dans la configuration standard. Éditer le fichier hôte en place (un remplacement atomique peut laisser un ancien inode monté ; recréer le proxy dans ce cas). Ne pas modifier simultanément la configuration depuis plusieurs terminaux. Les logs peuvent contenir des données sensibles. Versionner le modèle proxy/squid.conf et reporter les exceptions locales souhaitées dans Git sans secrets.
-
-Le proxy neuf utilise shutdown_lifetime 3 seconds, un délai Docker de 40 secondes et un entrypoint supprimant le PID résiduel au démarrage. Les configurations hôte existantes sont conservées (ajouter manuellement shutdown_lifetime 3 seconds si souhaité). Recréer l'ancien conteneur après build pour appliquer le nouvel entrypoint et le délai. LANG et LC_ALL sont fixés à C.UTF-8 pour améliorer l'encodage ; le problème de saisie Zsh n'est pas encore validé.
-
-Validation requise sur Mac : build, démarrage strict, domaine autorisé/refusé, reload, restart, permissions OMP et terminal interactif. Aucun Docker disponible dans l'environnement de génération.
-
-
-## v0.1.10 — Chromium natif
-
-Chromium et fonts-liberation sont installés depuis Debian Trixie avec
-`--no-install-recommends`, pour ARM64 et AMD64. `CHROME_BIN=/usr/bin/chromium`
-est défini dans l’image pour Karma/ChromeHeadless. Aucun téléchargement de
-navigateur par npm n’est nécessaire pour Karma. Les autres frameworks peuvent
-nécessiter une configuration explicite du chemin de l’exécutable.
-
-Après extraction, synchroniser les sources et lancer `make install`. Le proxy
-v0.1.9 et les volumes existants ne nécessitent aucune suppression.
-
-Vérifier depuis le Mac :
-
-```bash
-devbox chromium --version
-devbox sh -c 'echo "$CHROME_BIN"'
-devbox chromium --headless --disable-gpu --dump-dom about:blank
-```
-
-Le dernier test vérifie le démarrage réel du navigateur. Les restrictions Docker
-peuvent empêcher le sandbox Chromium de fonctionner ; ne pas ajouter
-`--no-sandbox` automatiquement ni assouplir les protections Docker. Diagnostiquer
-l’erreur avant toute modification. Le navigateur reste soumis au réseau strict ;
-les outils de test peuvent nécessiter une configuration proxy/loopback adaptée.
-Surcoût disque estimé : 350–620 Mo non compressés, à mesurer après build.
-Aucun build Docker ni test navigateur réel n’a été exécuté lors de la préparation
- de cette archive. Les permissions OMP restent inchangées depuis v0.1.9.
+See [SKILL.md](SKILL.md) for the detailed architecture/maintenance contract used by agents.
